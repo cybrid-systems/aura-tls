@@ -15,8 +15,6 @@ jobs:
   test:
     name: tls echo + verification
     runs-on: ubuntu-24.04
-    env:
-      AURA_INCLUDE: ${{ runner.temp }}/aura/include
     steps:
       - uses: actions/checkout@v4
       - name: OpenSSL dev + python
@@ -26,6 +24,8 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: native build
+        env:
+          AURA_INCLUDE: ${{ runner.temp }}/aura/include
         run: |
           mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
           curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
