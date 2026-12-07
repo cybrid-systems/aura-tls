@@ -1,0 +1,13 @@
+[package]
+name = "aura-tls"
+version = "0.1.0"
+aura = ">=0.3.9"
+license = "Apache-2.0"
+capabilities = ["network", "ffi"]
+exports = ["aura-tls/tls"]
+
+# 经 aura_ext 绑定系统 OpenSSL 3。应用须在自己的 aura.toml 里写
+# [allow-native] aura-tls = true，并在运行时授予 network,ffi。
+[native]
+abi = 1
+targets = ["linux-x86_64-gnu", "linux-arm64-gnu"]

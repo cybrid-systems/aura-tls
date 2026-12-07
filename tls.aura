@@ -1,0 +1,233 @@
+; aura-tls/tls — OpenSSL TLS client over memory BIOs (aura#5701)
+;
+; The socket stays in Aura: a transport feeds ciphertext to the session and
+; sends whatever the session drains. On std/socket that keeps recv on the
+; fiber-aware path; no OpenSSL socket call blocks a scheduler worker.
+;
+;   (tls-load [path]) → #t
+;       default path $AURA_TLS_EXT, then native/libaura_tls_ext.so
+;   (tls-client host [opts]) → session
+;       opts: (verify . #t/#f)      certificate + hostname check (default #t)
+;             (ca-file . path)      CA bundle (default: OpenSSL default paths)
+;             (ca-path . dir)       CA directory
+;             (sni . name)          SNI name (default host; IP hosts skip SNI)
+;             (min-version . 'tls1_2 | 'tls1_3 | 12 | 13)
+;   (tls-feed session bytes) → #t            append ciphertext
+;   (tls-handshake session) → 'done | 'need-read | 'need-write
+;   (tls-read session) → bytes | 'need-read | 'need-write | 'closed
+;   (tls-write session bytes) → n | 'need-read | 'need-write
+;   (tls-drain session) → bytes              ciphertext to send
+;   (tls-shutdown session) → int             produce close_notify
+;   (tls-peer-verified? session) → #t/#f
+;   (tls-verify-result session) → string     X509 result text
+;   (tls-version session) (tls-cipher session) → string
+;   (tls-close session)                      c-close! + free
+;
+;   (tls-upgrade transport host [opts]) → tls transport
+;       transport: alist with send (bytes), recv (timeout-ms) → bytes |
+;       'timeout | #f, close; the same shape aura-pg transports use. Runs
+;       the handshake (opts (handshake-timeout-ms . n), default 30000).
+;   (tls-connect host port hostname [opts]) → tls transport
+;       TCP connect + tls-upgrade, for standalone use.
+;
+; The app needs grants network,ffi and [allow-native] aura-tls = true.
+
+(require "std/bytes" all:)
+(require "std/ffi" all:)
+(require "std/socket" all:)
+(require "std/string" all:)
+
+(export tls-load tls-client tls-feed tls-handshake tls-read tls-write tls-drain
+        tls-shutdown tls-peer-verified? tls-verify-result tls-version tls-cipher
+        tls-close tls-upgrade tls-connect)
+
+(define ext #f)
+
+(define ext-names
+  (list "client" "feed" "drain" "handshake" "read" "write" "shutdown"
+        "peer_verified" "verify_result" "version" "cipher"))
+
+(define (default-path)
+  (let ((p (getenv "AURA_TLS_EXT")))
+    (if (and p (not (string=? p ""))) p "native/libaura_tls_ext.so")))
+
+(define (tls-load . path)
+  (unless ext
+    (let ((img (ext:load (if (pair? path) (car path) (default-path)) "aura-tls")))
+      (when (error? img)
+        (error "aura-tls: cannot load native part (set AURA_TLS_EXT or build native/)"))
+      (set! ext (map (lambda (n) (cons n (ext:func img n))) ext-names))))
+  #t)
+
+(define (fn name)
+  (unless ext (tls-load))
+  (cdr (assoc name ext)))
+
+(define (error-text v)
+  (if (string? v) v (format "~a" v)))
+
+(define (check v)
+  (if (error? v) (error (error-text v)) v))
+
+(define (opt opts key default)
+  (let ((hit (assoc key opts))) (if hit (cdr hit) default)))
+
+(define (min-version-code v)
+  (cond ((eq? v 'tls1_3) 13) ((eq? v 'tls1_2) 12)
+        ((number? v) v) (else 0)))
+
+(define (tls-client host . opt-args)
+  (let* ((opts (if (pair? opt-args) (car opt-args) (list)))
+         (verify (opt opts 'verify #t))
+         (ca-file (opt opts 'ca-file ""))
+         (ca-path (opt opts 'ca-path ""))
+         (sni (opt opts 'sni host))
+         (minv (min-version-code (opt opts 'min-version 0))))
+    (check ((fn "client") host (if verify 1 0)
+            (if (string? ca-file) ca-file "")
+            (if (string? ca-path) ca-path "")
+            (if (string? sni) sni "") minv))))
+
+(define (tls-feed s b)
+  (check ((fn "feed") s b))
+  #t)
+
+(define (tls-drain s) (check ((fn "drain") s)))
+
+(define (tls-handshake s)
+  (let ((r (check ((fn "handshake") s))))
+    (cond ((= r 0) 'done) ((= r 1) 'need-read) ((= r 2) 'need-write)
+          (else (error "aura-tls: unexpected handshake status" r)))))
+
+(define (tls-read s)
+  (let ((r (check ((fn "read") s))))
+    (cond ((bytes? r) r)
+          ((= r 0) 'closed)
+          ((= r 1) 'need-read)
+          ((= r 2) 'need-write)
+          (else (error "aura-tls: unexpected read status" r)))))
+
+(define (tls-write s b)
+  (let ((r (check ((fn "write") s b))))
+    (cond ((< r 0) (if (= r -1) 'need-read 'need-write))
+          (else r))))
+
+(define (tls-shutdown s) (check ((fn "shutdown") s)))
+(define (tls-peer-verified? s) (= 1 (check ((fn "peer_verified") s))))
+(define (tls-verify-result s) (check ((fn "verify_result") s)))
+(define (tls-version s) (check ((fn "version") s)))
+(define (tls-cipher s) (check ((fn "cipher") s)))
+(define (tls-close s) (c-close! s))
+
+(define (chunk n)
+  (if (> n 16384) 16384 n))
+
+; ── transports ──────────────────────────────────────────────────────
+; A transport is ((send . proc) (recv . proc) (close . proc)); recv takes a
+; timeout-ms and returns bytes, 'timeout or #f.
+
+(define (make-tls-transport s base)
+  (let ((base-send (cdr (assq 'send base)))
+        (base-recv (cdr (assq 'recv base)))
+        (base-close (cdr (assq 'close base))))
+    (define (flush-out)
+      (let ((out (tls-drain s)))
+        (when (> (bytes-length out) 0) (base-send out))))
+    (define (pump ms)
+      (let ((b (base-recv ms)))
+        (cond ((bytes? b) (tls-feed s b) #t)
+              ((eq? b 'timeout) 'timeout)
+              (else #f))))
+    (define (send b)
+      (let loop ((off 0))
+        (if (>= off (bytes-length b))
+            (flush-out)
+            (let* ((end (min (bytes-length b) (+ off 16384)))
+                   (n (tls-write s (bytes-slice b off end))))
+              (cond ((eq? n 'need-write) (flush-out) (loop off))
+                    ((eq? n 'need-read)
+                     (flush-out)
+                     (let ((p (pump #f)))
+                       (unless (eq? p #t) (error "aura-tls: server closed during write")))
+                     (loop off))
+                    ((= n 0) (error "aura-tls: write made no progress"))
+                    (else (flush-out) (loop (+ off n))))))))
+    (define (recv ms)
+      (let loop ()
+        (let ((r (tls-read s)))
+          (cond ((bytes? r) r)
+                ((eq? r 'closed) (flush-out) #f)
+                ((eq? r 'need-write) (flush-out) (loop))
+                ((eq? r 'need-read)
+                 (flush-out)
+                 (let ((p (pump ms)))
+                   (cond ((eq? p 'timeout) 'timeout)
+                         (p (loop))
+                         (else #f))))
+                (else (error "aura-tls: read failed"))))))
+    (define (close)
+      (try (begin (tls-shutdown s) (flush-out)) (catch (e) #f))
+      (tls-close s)
+      (base-close))
+    (list (cons 'send send) (cons 'recv recv) (cons 'close close) (cons 'session s))))
+
+(define (tls-upgrade transport host . opt-args)
+  (let* ((opts (if (pair? opt-args) (car opt-args) (list)))
+         (timeout (opt opts 'handshake-timeout-ms 30000))
+         (s (tls-client host opts))
+         (base-send (cdr (assq 'send transport)))
+         (base-recv (cdr (assq 'recv transport))))
+    (define (flush-out)
+      (let ((out (tls-drain s)))
+        (when (> (bytes-length out) 0) (base-send out))))
+    (define (pump ms)
+      (let ((b (base-recv ms)))
+        (cond ((bytes? b) (tls-feed s b) #t)
+              ((eq? b 'timeout) 'timeout)
+              (else #f))))
+    (try
+     (let ((deadline (+ (monotonic-ms) timeout)))
+       (let loop ()
+         (flush-out)
+         (let ((st (tls-handshake s)))
+           (flush-out)
+           (cond ((eq? st 'done)
+                  (make-tls-transport s transport))
+                 ((eq? st 'need-write) (loop))
+                 ((eq? st 'need-read)
+                  (let ((left (- deadline (monotonic-ms))))
+                    (if (<= left 0)
+                        (error "aura-tls: handshake timed out")
+                        (let ((p (pump left)))
+                          (cond ((eq? p 'timeout) (error "aura-tls: handshake timed out"))
+                                (p (loop))
+                                (else (error "aura-tls: connection closed during handshake")))))))
+                 (else (error "aura-tls: handshake failed"))))))
+     (catch (e) (tls-close s) (raise e)))))
+
+; ── std/socket convenience ──────────────────────────────────────────
+
+(define (send-all sock b off)
+  (when (< off (bytes-length b))
+    (let ((n (tcp-send-bytes sock b off)))
+      (if (and (integer? n) (> n 0))
+          (send-all sock b (+ off n))
+          (error "aura-tls: socket send failed")))))
+
+(define (tcp-transport host port timeout-ms)
+  (let ((sock (tcp-connect host port)))
+    (if (not (integer? sock))
+        (error (string-append "aura-tls: cannot connect to " host ":" (number->string port)))
+        (list (cons 'send (lambda (b) (send-all sock b 0)))
+              (cons 'recv (lambda (ms)
+                            (let ((r (tcp-recv-bytes-timeout sock 65536 (if ms ms timeout-ms))))
+                              (cond ((and (bytes? r) (> (bytes-length r) 0)) r)
+                                    ((eq? r 'timeout) 'timeout)
+                                    (else #f)))))
+              (cons 'close (lambda () (tcp-close sock)))))))
+
+(define (tls-connect host port hostname . opt-args)
+  (let* ((opts (if (pair? opt-args) (car opt-args) (list)))
+         (base (tcp-transport host port (opt opts 'timeout-ms 30000))))
+    (try (tls-upgrade base hostname opts)
+         (catch (e) ((cdr (assq 'close base))) (raise e)))))

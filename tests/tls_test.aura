@@ -1,0 +1,68 @@
+; TLS client against tests/tls_echo_server.py (CA and server cert made by
+; run-tests.sh). Env: AURA_TLS_TEST_PORT, AURA_TLS_CA.
+(require "std/bytes" all:)
+(require "std/string" all:)
+(require "aura-tls/tls" all:)
+
+(define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
+(define port (string->number (env "AURA_TLS_TEST_PORT" "0")))
+(define ca (env "AURA_TLS_CA" ""))
+(define failures 0)
+(define (check name ok)
+  (display (if ok "ok   " "FAIL ")) (display name) (newline)
+  (unless ok (set! failures (+ failures 1))))
+(define (connect host . opts)
+  (tls-connect "127.0.0.1" port host (if (pair? opts) (car opts) (list))))
+(define (tsend t b) ((cdr (assq 'send t)) b))
+(define (trecv t ms) ((cdr (assq 'recv t)) ms))
+(define (tclose t) ((cdr (assq 'close t))))
+(define (session t) (cdr (assq 'session t)))
+
+(define (read-exact t n)
+  (let loop ((acc (make-bytes 0 0)))
+    (if (>= (bytes-length acc) n) acc
+        (let ((b (trecv t 5000)))
+          (cond ((bytes? b) (loop (bytes-append acc b)))
+                ((eq? b 'timeout) (error "aura-tls test: read timed out"))
+                (else (error "aura-tls test: connection closed early")))))))
+
+(define (echo t payload)
+  (tsend t payload)
+  (read-exact t (bytes-length payload)))
+
+(check "tls-load" (tls-load))
+
+; 1. default verification with the test CA: chain + hostname
+(define t1 (connect "localhost" (list (cons 'ca-file ca))))
+(check "server cert verified" (tls-peer-verified? (session t1)))
+(check "TLS >= 1.2" (string-prefix? (tls-version (session t1)) "TLSv1."))
+(check "cipher negotiated" (> (string-length (tls-cipher (session t1))) 0))
+(check "echo small" (let ((got (echo t1 (string->bytes "hello aura-tls"))))
+                      (string=? (bytes->string got) "hello aura-tls")))
+(define big (make-bytes 100000 65))
+(check "echo 100k across records" (let ((got (echo t1 big))) (= (bytes-length got) 100000)))
+(tclose t1)
+
+; 2. an untrusted chain is refused (system trust store has no test CA)
+(define e2 (try (connect "localhost" (list)) (catch (e) e)))
+(check "reject untrusted chain" (and (string? e2) (string-contains? e2 "certificate verify failed")))
+
+; 3. the hostname must match the SAN (cert is localhost only)
+(define e3 (try (connect "127.0.0.1" (list (cons 'ca-file ca))) (catch (e) e)))
+(check "reject hostname mismatch" (and (string? e3) (string-contains? e3 "certificate verify failed")))
+
+; 4. verify . #f: handshake succeeds but peer_verified? is false
+(define t4 (connect "127.0.0.1" (list (cons 'verify #f))))
+(check "verify off records failure" (not (tls-peer-verified? (session t4))))
+(check "verify off still carries data"
+       (let ((got (echo t4 (string->bytes "insecure"))))
+         (string=? (bytes->string got) "insecure")))
+(tclose t4)
+
+; 5. explicit TLS 1.3 floor
+(define t5 (connect "localhost" (list (cons 'ca-file ca) (cons 'min-version 'tls1_3))))
+(check "min-version tls1_3" (string=? (tls-version (session t5)) "TLSv1.3"))
+(tclose t5)
+
+(display (if (= failures 0) "ALL PASSED" (string-append (number->string failures) " FAILED"))) (newline)
+(when (> failures 0) (error "aura-tls test failed"))

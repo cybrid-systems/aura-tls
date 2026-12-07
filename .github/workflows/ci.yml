@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  AURA_HEADERS: https://raw.githubusercontent.com/cybrid-systems/aura/main
+
+jobs:
+  test:
+    name: tls echo + verification
+    runs-on: ubuntu-24.04
+    env:
+      AURA_INCLUDE: ${{ runner.temp }}/aura/include
+    steps:
+      - uses: actions/checkout@v4
+      - name: OpenSSL dev + python
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev python3
+      - name: install aura (nightly)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: native build
+        run: |
+          mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          native/build.sh
+      - name: tests
+        run: |
+          aura --version || true
+          ./run-tests.sh
